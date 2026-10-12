@@ -54,9 +54,10 @@ public static class MauiProgram
 		builder.UseShaunebuNavigation(options =>
 		{
 			// Enterprise defaults demonstrated in the spec (section 64).
-			// Use Shell navigation by default in the MAUI sample so Shell.Current and
-			// the Shell navigation adapter are used for route-based and typed navigation.
-			options.DefaultNavigationMode  = NavigationPresentationMode.Shell;
+			// Use stack-based navigation for ordinary page commands. Flow transitions
+			// explicitly select Shell/Root, while Shell's absolute routes select a
+			// ShellContent root and therefore do not create a return entry.
+			options.DefaultNavigationMode  = NavigationPresentationMode.Push;
 			options.PreventDoubleNavigation = true;
 			options.DoubleNavigationThreshold = TimeSpan.FromMilliseconds(750);
 			options.EnableDiagnostics = true;          // Emits structured ILogger output.

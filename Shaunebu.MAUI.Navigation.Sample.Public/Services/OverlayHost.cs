@@ -1,110 +1,231 @@
 using Shaunebu.MAUI.Navigation.Abstractions;
 using Shaunebu.MAUI.Navigation.Overlays;
 using Shaunebu.MAUI.Navigation.Sample.Public.Pages.Overlays;
+using Microsoft.Maui.ApplicationModel;
+using Microsoft.Maui.Controls;
 
 namespace Shaunebu.MAUI.Navigation.Sample.Public.Services;
 
 /// <summary>
-/// Minimal sample-level overlay host.
-///
-/// Listens to <see cref="IOverlayNavigationService.StateChanged"/> and presents
-/// or dismisses real modal <see cref="ContentPage"/> overlays so they visually
-/// layer above all Shell content without touching the navigation stack.
-///
-/// This is deliberately sample-scope: it uses the library's state service as the
-/// single source of truth and reacts only to state changes.
+/// Sample-only adapter that presents the overlay service's loading and offline
+/// states as modal pages above Shell. Modal operations are serialized on the UI
+/// thread and a modal is removed only when the exact page owned by this host is
+/// the top modal page.
 /// </summary>
 public sealed class OverlayHost : IDisposable
 {
     private readonly IOverlayNavigationService _overlayService;
-
-    private LoadingOverlayPage? _loadingPage;
-    private NoInternetOverlayPage? _noInternetPage;
-
-    private bool _loadingVisible;
-    private bool _noInternetVisible;
+    private readonly IOverlayHostPlatform _platform;
+    private readonly Func<string?, ContentPage> _loadingPageFactory;
+    private readonly Func<string?, ContentPage> _noInternetPageFactory;
+    private readonly SemaphoreSlim _sync = new(1, 1);
+    private ContentPage? _loadingPage;
+    private IOverlayHostNavigation? _loadingNavigation;
+    private ContentPage? _noInternetPage;
+    private IOverlayHostNavigation? _noInternetNavigation;
+    private bool _disposed;
 
     public OverlayHost(IOverlayNavigationService overlayService)
+        : this(overlayService, MauiOverlayHostPlatform.Instance, CreateLoadingPage, CreateNoInternetPage)
     {
-        _overlayService = overlayService;
+    }
+
+    internal OverlayHost(
+        IOverlayNavigationService overlayService,
+        IOverlayHostPlatform platform,
+        Func<string?, ContentPage> loadingPageFactory,
+        Func<string?, ContentPage> noInternetPageFactory)
+    {
+        _overlayService = overlayService ?? throw new ArgumentNullException(nameof(overlayService));
+        _platform = platform ?? throw new ArgumentNullException(nameof(platform));
+        _loadingPageFactory = loadingPageFactory ?? throw new ArgumentNullException(nameof(loadingPageFactory));
+        _noInternetPageFactory = noInternetPageFactory ?? throw new ArgumentNullException(nameof(noInternetPageFactory));
         _overlayService.StateChanged += OnStateChanged;
     }
 
-    private void OnStateChanged(object? sender, EventArgs e)
-    {
-        // Marshal to the UI thread — StateChanged is raised from async overlay operations
-        // that may complete on a thread-pool thread.
-        MainThread.BeginInvokeOnMainThread(SyncOverlays);
-    }
+    private void OnStateChanged(object? sender, EventArgs e) => _ = ReconcileOnUiThreadAsync();
 
-    private void SyncOverlays()
-    {
-        var snapshot = _overlayService.GetSnapshot();
-        SyncLoading(snapshot.IsLoadingVisible);
-        SyncNoInternet(snapshot.IsNoInternetVisible);
-    }
+    internal Task ReconcileNowAsync() => ReconcileOnUiThreadAsync();
 
-    private void SyncLoading(bool shouldBeVisible)
+    private async Task ReconcileOnUiThreadAsync()
     {
-        if (shouldBeVisible == _loadingVisible) return;
-        _loadingVisible = shouldBeVisible;
-
-        if (shouldBeVisible)
+        try
         {
+            await _platform.InvokeOnMainThreadAsync(async () =>
+            {
+                await _sync.WaitAsync();
+                try
+                {
+                    if (_disposed) return;
+                    var snapshot = _overlayService.GetSnapshot();
+                    await SyncLoadingAsync(snapshot.IsLoadingVisible);
+                    await SyncNoInternetAsync(snapshot.IsNoInternetVisible);
+                }
+                finally
+                {
+                    _sync.Release();
+                }
+            });
+        }
+        catch
+        {
+            // A sample visual adapter must not leak an exception from an event callback.
+            // The next StateChanged event retries reconciliation against current state.
+        }
+    }
+
+    private async Task SyncLoadingAsync(bool visible)
+    {
+        if (visible)
+        {
+            var navigation = _platform.GetCurrentNavigation();
+            if (navigation is null) return;
+            if (_loadingPage is not null)
+            {
+                if (ReferenceEquals(_loadingNavigation?.RootIdentity, navigation.RootIdentity) && navigation.ModalStack.Contains(_loadingPage)) return;
+                ClearLoading(); // Root changed or the page was dismissed outside this host.
+            }
             var message = (_overlayService.GetParameter("Loading") as LoadingOverlayOptions)?.Message;
-            _loadingPage = new LoadingOverlayPage();
-            _loadingPage.SetMessage(message);
-            PushOverlayModal(_loadingPage);
+            var page = _loadingPageFactory(message);
+            _loadingPage = page;
+            _loadingNavigation = navigation;
+            try
+            {
+                await navigation.PushModalAsync(page);
+            }
+            catch
+            {
+                if (!navigation.ModalStack.Contains(page)) ClearLoading();
+                throw;
+            }
+            if (_disposed) await DismissOwnedAsync(page, navigation, ClearLoading);
+            return;
         }
-        else
-        {
-            PopOverlayModal(ref _loadingPage);
-        }
+
+        await DismissOwnedAsync(_loadingPage, _loadingNavigation, ClearLoading);
     }
 
-    private void SyncNoInternet(bool shouldBeVisible)
+    private async Task SyncNoInternetAsync(bool visible)
     {
-        if (shouldBeVisible == _noInternetVisible) return;
-        _noInternetVisible = shouldBeVisible;
-
-        if (shouldBeVisible)
+        if (visible)
         {
+            var navigation = _platform.GetCurrentNavigation();
+            if (navigation is null) return;
+            if (_noInternetPage is not null)
+            {
+                if (ReferenceEquals(_noInternetNavigation?.RootIdentity, navigation.RootIdentity) && navigation.ModalStack.Contains(_noInternetPage)) return;
+                ClearNoInternet(); // Root changed or the page was dismissed outside this host.
+            }
             var message = (_overlayService.GetParameter("NoInternet") as NoInternetOverlayOptions)?.Message;
-            _noInternetPage = new NoInternetOverlayPage();
-            _noInternetPage.SetMessage(message);
-            PushOverlayModal(_noInternetPage);
+            var page = _noInternetPageFactory(message);
+            _noInternetPage = page;
+            _noInternetNavigation = navigation;
+            try
+            {
+                await navigation.PushModalAsync(page);
+            }
+            catch
+            {
+                if (!navigation.ModalStack.Contains(page)) ClearNoInternet();
+                throw;
+            }
+            if (_disposed) await DismissOwnedAsync(page, navigation, ClearNoInternet);
+            return;
         }
-        else
-        {
-            PopOverlayModal(ref _noInternetPage);
-        }
+
+        await DismissOwnedAsync(_noInternetPage, _noInternetNavigation, ClearNoInternet);
     }
 
-    private static void PushOverlayModal(ContentPage page)
+    private static ContentPage CreateLoadingPage(string? message)
     {
-        var window = Application.Current?.Windows.FirstOrDefault();
-        if (window?.Page is null) return;
-
-        // Present as a modal so it sits above the entire Shell visual tree.
-        _ = window.Page.Navigation.PushModalAsync(page, animated: false);
+        var page = new LoadingOverlayPage();
+        page.SetMessage(message);
+        return page;
     }
 
-    private static void PopOverlayModal<T>(ref T? page) where T : ContentPage
+    private static ContentPage CreateNoInternetPage(string? message)
+    {
+        var page = new NoInternetOverlayPage();
+        page.SetMessage(message);
+        return page;
+    }
+
+    private async Task DismissOwnedAsync(ContentPage? page, IOverlayHostNavigation? ownerNavigation, Action clear)
     {
         if (page is null) return;
-        var captured = page;
-        page = null;
+        var navigation = _platform.GetCurrentNavigation();
+        // A root replacement means this host can no longer safely mutate its old navigator.
+        if (navigation is null || ownerNavigation is null || !ReferenceEquals(navigation.RootIdentity, ownerNavigation.RootIdentity))
+        {
+            clear();
+            return;
+        }
 
-        var window = Application.Current?.Windows.FirstOrDefault();
-        if (window?.Page is null) return;
+        var stack = navigation.ModalStack;
+        if (!stack.Contains(page))
+        {
+            clear(); // It was dismissed externally.
+            return;
+        }
 
-        var modalStack = window.Page.Navigation.ModalStack;
-        if (modalStack.Contains(captured))
-            _ = window.Page.Navigation.PopModalAsync(animated: false);
+        // PopModalAsync always removes the top entry. Never call it for a buried
+        // owned page, because an unrelated app modal may now be above it.
+        if (!ReferenceEquals(stack.LastOrDefault(), page)) return;
+        await navigation.PopModalAsync();
+        if (!navigation.ModalStack.Contains(page)) clear();
+    }
+
+    private void ClearLoading()
+    {
+        _loadingPage = null;
+        _loadingNavigation = null;
+    }
+
+    private void ClearNoInternet()
+    {
+        _noInternetPage = null;
+        _noInternetNavigation = null;
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         _overlayService.StateChanged -= OnStateChanged;
+    }
+}
+
+internal interface IOverlayHostPlatform
+{
+    Task InvokeOnMainThreadAsync(Func<Task> action);
+    IOverlayHostNavigation? GetCurrentNavigation();
+}
+
+internal interface IOverlayHostNavigation
+{
+    object RootIdentity { get; }
+    IReadOnlyList<Page> ModalStack { get; }
+    Task PushModalAsync(Page page);
+    Task PopModalAsync();
+}
+
+internal sealed class MauiOverlayHostPlatform : IOverlayHostPlatform
+{
+    public static MauiOverlayHostPlatform Instance { get; } = new();
+
+    public Task InvokeOnMainThreadAsync(Func<Task> action) => MainThread.InvokeOnMainThreadAsync(action);
+
+    public IOverlayHostNavigation? GetCurrentNavigation()
+    {
+        var root = Application.Current?.Windows.FirstOrDefault()?.Page;
+        return root is null ? null : new MauiOverlayHostNavigation(root);
+    }
+
+    private sealed class MauiOverlayHostNavigation(Page root) : IOverlayHostNavigation
+    {
+        public object RootIdentity => root;
+        public IReadOnlyList<Page> ModalStack => root.Navigation.ModalStack;
+        public Task PushModalAsync(Page page) => root.Navigation.PushModalAsync(page, animated: false);
+        public Task PopModalAsync() => root.Navigation.PopModalAsync(animated: false);
     }
 }
